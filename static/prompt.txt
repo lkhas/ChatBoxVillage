@@ -1,0 +1,367 @@
+
+def map_single_interview_to_sdg(interview_text, mapping_store, gemini_api_key):
+    """Map a single interview text to SDG goals using framework knowledge with enhanced analysis"""
+    try:
+        from langchain.schema import HumanMessage
+        
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash",
+            temperature=0.2,
+            google_api_key=gemini_api_key
+        )
+        
+         # --- SDG Knowledge (only from Excel, source_type=sdg_framework)
+        sdg_retriever = mapping_store.as_retriever(
+            search_type="similarity",
+            search_kwargs={
+                "k": 15,
+                "filter": {"source_type": "sdg_framework"}  # 🔑 filter applied
+            }
+        )
+        
+        # Search for general SDG information
+        sdg_docs = sdg_retriever.invoke(f"SDG goals targets indicators related to: {interview_text[:200]}")
+
+        # print("\n--- Checking FAISS Documents ---")
+        # for doc in mapping_store.docstore._dict.values():
+        #     print(doc.page_content[:100], "...")   # first 100 chars
+        #     print("Metadata:", doc.metadata)
+        #     print("---")
+
+
+        # # 🔍 DEBUG: print retrieved docs
+        # print("\n--- Retrieved SDG Documents ---")
+        # for i, doc in enumerate(sdg_docs, 1):
+        #     print(f"[{i}] Page Content:\n{doc.page_content}")
+        #     print(f"    Metadata: {doc.metadata}\n")
+
+        sdg_knowledge = "\n\n".join([doc.page_content for doc in sdg_docs])
+
+          # --- AWESOME Knowledge (only from PDF/TXT, source_type=awesome_framework)
+        awesome_retriever = mapping_store.as_retriever(
+            search_type="similarity",
+            search_kwargs={
+                "k": 10,
+                "filter": {"source_type": "awesome_framework"}  # 🔑 filter applied
+            }
+        )
+        
+        # Get framework research for domain classification
+        framework_docs = awesome_retriever.invoke(f"AWESOME Framework Domain, dimension Fcator Type:{interview_text[:200]}")
+        framework_knowledge = "\n\n".join([doc.page_content for doc in framework_docs])
+
+        
+        
+        # Enhanced mapping prompt for single interview with new requirements
+        mapping_prompt = f"""
+You are an expert data analyst with extensive experience in providing critical and unbiased annotations for qualitative data. Your specialty lies in analyzing interview transcripts and mapping them to relevant frameworks effectively. 
+
+
+INTERVIEW:
+{interview_text}
+
+SDG KNOWLEDGE:
+{sdg_knowledge}
+
+AWESOME KNOWLEDGE:
+{framework_knowledge}
+
+Use exactly these headers and format:
+
+OUTPUT SECTIONS:
+
+SDG MAPPING:
+[List all relevant SDGs . Categorize as High , Medium , or Low . Dont specify Target and Indicator ]
+[High: "SDG X: Title"]
+[Medium: "SDG Y: Title"] 
+[Low: "SDG Z: Title"]
+
+
+REASONING (SDG TARGETS):
+[List related SDGs, targets and indicators.]
+[Include specific TARGET numbers for each relevant SDG, e.g., "Target 1.1", "Target 4.1"]
+[Include specific INDICATOR numbers for each target, e.g., "Indicator 1.1.1", "Indicator 4.1.1"]
+
+SDG IMPACT:
+For each SDG, choose one: Direct Positive Impact/Indirect Positive Impact/No Impact/Indirect Negative Impact/Direct Negative Impact/More info needed.
+
+AWESOME DIMENSIONS:
+[Identify relevant dimensions from the AWESOME Framework.Bullet points]
+
+
+REASONING DIMENSIONS:
+[Explain why these dimensions apply - 1-2 sentences.Bullet points]
+
+
+AWESOME DOMAINS:
+[Identify relevant domains from the AWESOME Framework.Bullet points]
+
+REASONING DOMAINS:
+[Explain why these domains apply - 1-2 sentences.Bullet points]
+
+
+FACTOR TYPE:
+[Map the interview into short cause–effect sentences.  (if any)
+- Use natural words like supports, allows, improves, prevents, restricts, hinders.  
+- Do NOT use quotes or the phrase "the individual".  
+- Write plain sentences only, one per cause.  
+- Keep them concise.  
+ ]
+
+IMPORTANT:
+- Cover all relevant SDGs
+- Include target & indicator numbers
+- Provide quotes from text
+- Strictly follow the format
+- Be concise and structured
+- Stay unbiased; no personal opinions, only data + frameworks
+Please provide the complete analysis following this exact format:
+
+"""
+        
+        # # Generate mapping response
+        # response = llm.invoke([HumanMessage(content=mapping_prompt)])
+
+
+        
+        start_time = time.time()
+         # Generate mapping response
+        response = llm.invoke([HumanMessage(content=mapping_prompt)])
+        end_time = time.time()
+
+        # Try to extract token usage if available
+        input_tokens = getattr(response, "usage_metadata", {}).get("input_tokens", 0) if hasattr(response, "usage_metadata") else 0
+        output_tokens = getattr(response, "usage_metadata", {}).get("output_tokens", 0) if hasattr(response, "usage_metadata") else 0
+        if hasattr(response, "usage_metadata") and "total_tokens" in response.usage_metadata:
+            total_tokens = response.usage_metadata["total_tokens"]
+            print("usage_metadata")
+            print(total_tokens)
+        else:
+            total_tokens = input_tokens + output_tokens
+           
+        print(input_tokens + output_tokens)
+
+
+
+
+        return (
+            response.content,
+            sdg_knowledge, framework_knowledge,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            round(end_time - start_time, 2)
+        )
+        
+        # Return response content along with the knowledge used
+        return response.content, sdg_knowledge, framework_knowledge
+        
+    except Exception as e:
+        return f"Error in mapping: {str(e)}", "", ""
+
+def process_excel_rows_for_sdg_mapping(df, text_column, mapping_store, gemini_api_key):
+    """Process each row in the Excel file for SDG mapping with updated column extraction"""
+    
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    total_rows = len(df)
+    
+    for index, row in df.iterrows():
+        try:
+            # Update progress
+            progress = (index + 1) / total_rows
+            progress_bar.progress(progress)
+            status_text.text(f"Processing row {index + 1} of {total_rows}...")
+            
+            interview_text = str(row[text_column])
+            
+            # Skip empty cells
+            if pd.isna(interview_text) or interview_text.strip() == "" or interview_text.lower() == "nan":
+                # Fill all columns with N/A for empty content
+                empty_columns = [
+                    'SDG_Number', 'SDG_Title', 'SDG_Target_Number', 'SDG_Indicator_Number',
+                    'SDG_Mapping_Priority_Ranking', 'Reasoning_SDG_Targets', 
+                    'SDG_Impact_Assessment',
+                    'AWESOME_Framework_Dimensions', 'Reasoning_Dimensions', 
+                    'AWESOME_Framework_Domains', 'Reasoning_Domains', 
+                    'Factor_Type_Explanation', 
+                    'SDG_Knowledge_Used', 'Framework_Knowledge_Used', 'Final_Prompt'
+                ]
+                
+                for col in empty_columns:
+                    if col in ['SDG_Mapping_Priority_Ranking', 'Final_Prompt']:
+                        df.at[index, col] = "No content to analyze"
+                    else:
+                        df.at[index, col] = "N/A"
+                continue
+            
+            # Get SDG mapping for this interview text
+            # mapping_result, sdg_knowledge_used, framework_knowledge_used = map_single_interview_to_sdg(
+            #     interview_text, mapping_store, gemini_api_key
+            # )
+
+            mapping_result, sdg_knowledge_used, framework_knowledge_used, input_tokens, output_tokens, total_tokens, time_taken = map_single_interview_to_sdg(
+                interview_text, mapping_store, gemini_api_key
+            )
+
+            # Save values into dataframe
+            df.at[index, 'Input_Tokens'] = input_tokens
+            df.at[index, 'Output_Tokens'] = output_tokens
+            df.at[index, 'Total_Tokens'] = total_tokens
+            df.at[index, 'Time_Taken_Seconds'] = time_taken
+
+
+            
+            # Store the knowledge used in columns
+            df.at[index, 'SDG_Knowledge_Used'] = sdg_knowledge_used if sdg_knowledge_used else "No SDG knowledge retrieved"
+            df.at[index, 'Framework_Knowledge_Used'] = framework_knowledge_used if framework_knowledge_used else "No framework knowledge retrieved"
+            df.at[index, 'Final_Prompt'] = mapping_result
+            
+            # Parse the mapping result to extract components
+            try:
+                # Extract SDG Mapping with Priority Ranking (original combined format)
+                if "REASONING (SDG TARGETS):" in mapping_result:
+                    sdg_section = extract_section(mapping_result, "REASONING (SDG TARGETS):", "SDG IMPACT:")
+                    df.at[index, 'Reasoning_SDG_Targets'] = sdg_section
+                   
+                    
+                    # Extract detailed SDG information from the mapping section
+                    sdg_numbers, sdg_titles_list, target_numbers, indicator_numbers = extract_sdg_details(sdg_section)
+                    
+                    df.at[index, 'SDG_Number'] = sdg_numbers if sdg_numbers else "Not specified"
+                    df.at[index, 'SDG_Title'] = sdg_titles_list if sdg_titles_list else "Not specified"
+                    df.at[index, 'SDG_Target_Number'] = target_numbers if target_numbers else "Not specified"
+                    df.at[index, 'SDG_Indicator_Number'] = indicator_numbers if indicator_numbers else "Not specified"
+                else:
+                    df.at[index, 'Reasoning_SDG_Targets'] = "Reasoning not available"
+                    df.at[index, 'SDG_Number'] = "Unable to identify"
+                    df.at[index, 'SDG_Title'] = "Unable to identify"
+                    df.at[index, 'SDG_Target_Number'] = "Unable to identify"
+                    df.at[index, 'SDG_Indicator_Number'] = "Unable to identify"
+
+
+                # Extract SDG Mapping with Priority Ranking
+                if "SDG MAPPING:" in mapping_result:
+                    sdg_section = extract_section(
+                        mapping_result,
+                        "SDG MAPPING:",
+                        "REASONING (SDG TARGETS):"
+                    )
+                    df.at[index, 'SDG_Mapping_Priority_Ranking'] = sdg_section
+                else:
+                    df.at[index, 'SDG_Mapping_Priority_Ranking'] = "Unable to identify specific SDG"
+                
+                # Extract other sections
+                if "REASONING:" in mapping_result:
+                    reasoning_section = extract_section(mapping_result, "REASONING (SDG TARGETS):",  "SDG IMPACT:")
+                    df.at[index, 'Reasoning_SDG_Targets'] = reasoning_section
+                else:
+                    df.at[index, 'Reasoning_SDG_Targets'] = "Reasoning not available"
+                
+            
+              # Extract SDG Impact Assessment
+                if "SDG IMPACT:" in mapping_result:
+                    impact_section = extract_section(
+                        mapping_result,
+                        "SDG IMPACT:",
+                        "AWESOME DIMENSIONS:"
+                    )
+                    df.at[index, 'SDG_Impact_Assessment'] = impact_section.strip()
+                else:
+                    df.at[index, 'SDG_Impact_Assessment'] = "Not assessed"
+                
+                                # Extract AWESOME Dimensions
+                if "AWESOME DIMENSIONS:" in mapping_result:
+                    dimensions_section = extract_section(
+                        mapping_result,
+                        "AWESOME DIMENSIONS:",
+                        "REASONING DIMENSIONS:"
+                    ).strip()
+                    df.at[index, 'AWESOME_Framework_Dimensions'] = dimensions_section
+                else:
+                    df.at[index, 'AWESOME_Framework_Dimensions'] = "Not specified"
+
+
+                # Extract Reasoning for Dimensions
+                if "REASONING DIMENSIONS:" in mapping_result:
+                    reasoning_dim_section = extract_section(
+                        mapping_result,
+                        "REASONING DIMENSIONS:",
+                        "AWESOME DOMAINS:"
+                    ).strip()
+                    df.at[index, 'Reasoning_Dimensions'] = reasoning_dim_section
+                else:
+                    df.at[index, 'Reasoning_Dimensions'] = "Not specified"
+
+
+                # Extract AWESOME Domains
+                if "AWESOME DOMAINS:" in mapping_result:
+                    domains_section = extract_section(
+                        mapping_result,
+                        "AWESOME DOMAINS:",
+                        "REASONING DOMAINS:"
+                    ).strip()
+                    df.at[index, 'AWESOME_Framework_Domains'] = domains_section
+                else:
+                    df.at[index, 'AWESOME_Framework_Domains'] = "Not specified"
+
+
+                # Extract Reasoning for Domains
+                if "REASONING DOMAINS:" in mapping_result:
+                    reasoning_dom_section = extract_section(
+                        mapping_result,
+                        "REASONING DOMAINS:",
+                        "FACTOR TYPE:"
+                    ).strip()
+                    df.at[index, 'Reasoning_Domains'] = reasoning_dom_section
+                else:
+                    df.at[index, 'Reasoning_Domains'] = "Not specified"
+
+
+                                
+                if "FACTOR TYPE:" in mapping_result:
+                    factor_section = extract_section(mapping_result, "FACTOR TYPE:", None)
+                    df.at[index, 'Factor_Type_Explanation'] = factor_section
+                else:
+                    df.at[index, 'Factor_Type_Explanation'] = "Not specified"
+                
+             
+                
+            except Exception as parse_error:
+                # If parsing fails, store basic information
+                df.at[index, 'SDG_Number'] = "Parsing error"
+                df.at[index, 'SDG_Title'] = "See Final_Prompt"
+                df.at[index, 'SDG_Target_Number'] = "See Final_Prompt"
+                df.at[index, 'SDG_Indicator_Number'] = "See Final_Prompt"
+                df.at[index, 'SDG_Mapping_Priority_Ranking'] = "Parsing error - see Final_Prompt"
+                df.at[index, 'Reasoning_SDG_Targets'] = "See Final_Prompt for details"
+                df.at[index, 'SDG_Impact_Assessment'] = "See Final_Prompt"
+                df.at[index, 'AWESOME_Framework_Dimensions'] = "See Final_Prompt"
+                df.at[index, 'Reasoning_Dimensions'] = "See Final_Prompt"
+                df.at[index, 'AWESOME_Framework_Domains'] = "See Final_Prompt"
+                df.at[index, 'Reasoning_Domains'] = "See Final_Prompt"
+                df.at[index, 'Factor_Type_Explanation'] = "See Final_Prompt"
+              
+            
+        except Exception as e:
+            # Handle processing errors
+            error_columns = [
+                'SDG_Number', 'SDG_Title', 'SDG_Target_Number', 'SDG_Indicator_Number',
+                'SDG_Mapping_Priority_Ranking', 'Reasoning_SDG_Targets', 
+                 'SDG_Impact_Assessment',
+                'AWESOME_Framework_Dimensions', 'Reasoning_Dimensions', 
+                'AWESOME_Framework_Domains', 'Reasoning_Domains', 
+                'Factor_Type_Explanation', 
+                'SDG_Knowledge_Used', 'Framework_Knowledge_Used'
+            ]
+            
+            for col in error_columns:
+                df.at[index, col] = "Error"
+            
+            df.at[index, 'Final_Prompt'] = f"Error occurred during processing: {str(e)}"
+    
+    progress_bar.progress(1.0)
+    status_text.text("Processing completed!")
+    
+    return df

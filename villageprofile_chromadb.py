@@ -3,7 +3,7 @@ import openai
 from datetime import datetime
 from langchain.chat_models import ChatOpenAI
 from langchain.embeddings import OpenAIEmbeddings
-from langchain.vectorstores import FAISS
+from langchain.vectorstores import Chroma
 from langchain.memory import ConversationBufferMemory
 from langchain.chains import ConversationalRetrievalChain
 from langchain.prompts import ChatPromptTemplate, SystemMessagePromptTemplate, HumanMessagePromptTemplate
@@ -20,6 +20,9 @@ import pandas as pd
 from typing import List, Tuple
 import io
 import json
+import chromadb
+from chromadb.config import Settings
+import shutil
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -108,6 +111,12 @@ def initialize_session_state():
     
     if "vector_store_ready" not in st.session_state:
         st.session_state.vector_store_ready = False
+    
+    if "chroma_client" not in st.session_state:
+        st.session_state.chroma_client = None
+    
+    if "collection_name" not in st.session_state:
+        st.session_state.collection_name = "village_profile_docs"
 
 def process_uploaded_file(uploaded_file):
     """Process uploaded file and extract text content"""
@@ -150,8 +159,8 @@ def process_uploaded_file(uploaded_file):
         st.error(f"Error processing file {uploaded_file.name}: {str(e)}")
         return []
 
-def create_vector_store(documents, openai_api_key):
-    """Create vector store from uploaded documents"""
+def create_chroma_vector_store(documents, openai_api_key):
+    """Create ChromaDB vector store from uploaded documents"""
     try:
         # Split documents into chunks
         text_splitter = RecursiveCharacterTextSplitter(
@@ -172,13 +181,76 @@ def create_vector_store(documents, openai_api_key):
         # Create embeddings
         embeddings = OpenAIEmbeddings(openai_api_key=openai_api_key)
         
-        # Create vector store
-        vector_store = FAISS.from_documents(split_documents, embeddings)
+        # Define persistent directory for ChromaDB
+        persist_directory = "./chroma_db"
+        
+        # Create ChromaDB client with persistent storage
+        chroma_client = chromadb.PersistentClient(path=persist_directory)
+        
+        # Store client in session state
+        st.session_state.chroma_client = chroma_client
+        
+        # Create or get collection
+        try:
+            # Try to delete existing collection first
+            chroma_client.delete_collection(name=st.session_state.collection_name)
+        except:
+            pass  # Collection doesn't exist, which is fine
+        
+        # Create vector store with ChromaDB
+        vector_store = Chroma.from_documents(
+            documents=split_documents,
+            embedding=embeddings,
+            client=chroma_client,
+            collection_name=st.session_state.collection_name,
+            persist_directory=persist_directory
+        )
+        
+        # Persist the collection
+        vector_store.persist()
         
         return vector_store
     
     except Exception as e:
-        st.error(f"Error creating vector store: {str(e)}")
+        st.error(f"Error creating ChromaDB vector store: {str(e)}")
+        return None
+
+def load_existing_chroma_store(openai_api_key):
+    """Load existing ChromaDB vector store if available"""
+    try:
+        persist_directory = "./chroma_db"
+        
+        # Check if directory exists
+        if not os.path.exists(persist_directory):
+            return None
+        
+        # Create ChromaDB client
+        chroma_client = chromadb.PersistentClient(path=persist_directory)
+        
+        # Create embeddings
+        embeddings = OpenAIEmbeddings(openai_api_key=openai_api_key)
+        
+        # Try to load existing collection
+        try:
+            vector_store = Chroma(
+                client=chroma_client,
+                collection_name=st.session_state.collection_name,
+                embedding_function=embeddings,
+                persist_directory=persist_directory
+            )
+            
+            # Test if collection has documents
+            test_results = vector_store.similarity_search("test", k=1)
+            
+            st.session_state.chroma_client = chroma_client
+            return vector_store
+            
+        except Exception as e:
+            st.warning(f"Could not load existing ChromaDB collection: {str(e)}")
+            return None
+    
+    except Exception as e:
+        st.error(f"Error loading existing ChromaDB: {str(e)}")
         return None
 
 def build_chat_history(chat_history: List[Tuple[str, str]]) -> List:
@@ -279,41 +351,60 @@ def display_chat_history():
             with st.chat_message("assistant"):
                 st.markdown(f'<div class="bot-message">{message["content"]}</div>', unsafe_allow_html=True)
 
+def get_chroma_stats():
+    """Get statistics about the ChromaDB collection"""
+    try:
+        if st.session_state.vector_store and st.session_state.chroma_client:
+            collection = st.session_state.chroma_client.get_collection(st.session_state.collection_name)
+            count = collection.count()
+            return count
+        return 0
+    except Exception as e:
+        return 0
+
+def clear_chroma_database():
+    """Clear the ChromaDB database"""
+    try:
+        persist_directory = "./chroma_db"
+        if os.path.exists(persist_directory):
+            shutil.rmtree(persist_directory)
+            st.success("✅ ChromaDB database cleared successfully!")
+        else:
+            st.info("ℹ️ No ChromaDB database found to clear.")
+    except Exception as e:
+        st.error(f"Error clearing ChromaDB: {str(e)}")
+
 def main():
     """Main function to run the Streamlit app"""
     
     # Page header
-    st.markdown('<div class="main-header"><h1>🤖 Village Chatbot</h1><p>Upload your villgae documents and ask questions!</p></div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header"><h1>🤖 Village Chatbot</h1><p>Upload your village documents and ask questions!</p></div>', unsafe_allow_html=True)
     
     # Initialize session state
     initialize_session_state()
     
     # Sidebar for configuration
     with st.sidebar:
-   
         
-        # # OpenAI API Key input
-        # openai_api_key = st.text_input(
-        #     "OpenAI API Key",
-        #     type="password",
-        #     value=st.session_state.get("openai_api_key", ""),
-        #     help="Enter your OpenAI API key to enable the chatbot"
-        # )
-        
-        # if openai_api_key:
-        #     st.session_state.openai_api_key = openai_api_key
-        #     st.success("✅ API Key configured")
-
         openai_api_key = os.getenv("OPENAI_API_KEY")
-
         
         st.header("📁 Knowledge Base")
-
-      
+        
+        # Load existing ChromaDB on startup
+        if not st.session_state.vector_store_ready and openai_api_key:
+            existing_store = load_existing_chroma_store(openai_api_key)
+            if existing_store:
+                st.session_state.vector_store = existing_store
+                st.session_state.qa_chain = create_conversational_chain(
+                    existing_store,
+                    openai_api_key
+                )
+                st.session_state.vector_store_ready = True
+                st.success("✅ Loaded existing ChromaDB collection!")
         
         # File upload section
         uploaded_files = st.file_uploader(
-            "Upload village Profile Documents",
+            "Upload Village Profile Documents",
             type=['pdf', 'txt', 'csv', 'docx'],
             accept_multiple_files=True,
             help="Upload PDF, TXT, CSV, or DOCX files containing village policies"
@@ -333,8 +424,8 @@ def main():
                             st.session_state.uploaded_files.append(uploaded_file.name)
                     
                     if all_documents:
-                        # Create vector store
-                        st.session_state.vector_store = create_vector_store(
+                        # Create ChromaDB vector store
+                        st.session_state.vector_store = create_chroma_vector_store(
                             all_documents, 
                             openai_api_key
                         )
@@ -346,9 +437,9 @@ def main():
                                 openai_api_key
                             )
                             st.session_state.vector_store_ready = True
-                            st.success("✅ Documents processed successfully!")
+                            st.success("✅ Documents processed and stored in ChromaDB successfully!")
                         else:
-                            st.error("❌ Failed to create vector store")
+                            st.error("❌ Failed to create ChromaDB vector store")
                     else:
                         st.error("❌ No documents were processed successfully")
         
@@ -366,25 +457,34 @@ def main():
             st.session_state.qa_chain = None
             st.session_state.uploaded_files = []
             st.session_state.vector_store_ready = False
+            st.session_state.chroma_client = None
+            st.rerun()
+        
+        # Clear ChromaDB button
+        if st.button("🗂️ Clear ChromaDB"):
+            clear_chroma_database()
+            st.session_state.vector_store = None
+            st.session_state.qa_chain = None
+            st.session_state.vector_store_ready = False
+            st.session_state.chroma_client = None
             st.rerun()
         
         # Status indicators
         st.header("📊 Status")
-       
         
         if st.session_state.vector_store_ready:
-            st.markdown('<p class="status-success">✅ Knowledge Base: Ready</p>', unsafe_allow_html=True)
+            st.markdown('<p class="status-success">✅ Knowledge Base: Ready (ChromaDB)</p>', unsafe_allow_html=True)
+            # Show ChromaDB stats
+            doc_count = get_chroma_stats()
+            st.metric("📚 Documents in ChromaDB", doc_count)
         else:
             st.markdown('<p class="status-error">❌ Knowledge Base: Not Ready</p>', unsafe_allow_html=True)
         
-        st.metric("Total Messages", len(st.session_state.messages))
-        st.metric("Files Uploaded", len(st.session_state.uploaded_files))
+        st.metric("💬 Total Messages", len(st.session_state.messages))
+        st.metric("📁 Files Uploaded", len(st.session_state.uploaded_files))
 
-         
         # Add export section
         create_export_section()
-
-   
 
     # Main content area
     if not openai_api_key == os.getenv("OPENAI_API_KEY"):
@@ -394,7 +494,7 @@ def main():
             <p>1. Enter your OpenAI API key in the sidebar</p>
             <p>2. Upload your village profile documents</p>
             <p>3. Click "Process Documents" to build the knowledge base</p>
-            <p>4. Start asking questions about yourvillage profile!</p>
+            <p>4. Start asking questions about your village profile!</p>
         </div>
         """, unsafe_allow_html=True)
         return
@@ -405,6 +505,7 @@ def main():
             <h3>📁 Upload Knowledge Documents</h3>
             <p>Please upload your village profile documents in the sidebar to get started.</p>
             <p>Supported formats: PDF, TXT, CSV, DOCX</p>
+            <p><strong>ChromaDB Integration:</strong> Your documents will be stored in a persistent ChromaDB for better performance and retrieval.</p>
         </div>
         """, unsafe_allow_html=True)
         return
@@ -414,7 +515,6 @@ def main():
     
     # Display existing chat history
     display_chat_history()
- 
     
     # Chat input
     if prompt := st.chat_input("Ask me about village profile..."):
@@ -438,25 +538,21 @@ def main():
         # Update conversation history for context
         st.session_state.chat_history.append((prompt, response))
 
-            
         # Rerun the app to refresh sidebar stats
         st.rerun()
     
     # Footer
     st.markdown("---")
-    st.markdown("**Note**: This chatbot uses OpenAI's GPT-4 model. Upload your village profile documents first to create a knowledge base for accurate responses.")
- 
-    
+    st.markdown("**Note**: This chatbot uses OpenAI's GPT-4 model and ChromaDB for vector storage. Upload your village profile documents first to create a knowledge base for accurate responses.")
 
-# Make sure these functions are defined BEFORE create_export_section()
-
+# Export functions (keeping the same as original)
 def export_conversation_to_txt():
     """Export conversation history to text format"""
     if not st.session_state.messages:
         return None
     
     export_content = []
-    export_content.append(" village profile Chatbot - Conversation Export")
+    export_content.append("Village Profile Chatbot - Conversation Export")
     export_content.append("=" * 50)
     export_content.append(f"Export Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     export_content.append(f"Total Messages: {len(st.session_state.messages)}")
@@ -483,7 +579,8 @@ def export_conversation_to_json():
             "export_date": datetime.now().isoformat(),
             "total_messages": len(st.session_state.messages),
             "uploaded_files": st.session_state.uploaded_files,
-            "chatbot_version": "village profiley Chatbot v2.0"
+            "chatbot_version": "Village Profile Chatbot v2.0 (ChromaDB)",
+            "vector_store": "ChromaDB"
         },
         "conversation": st.session_state.messages
     }
@@ -512,9 +609,6 @@ def export_conversation_to_csv():
     df.to_csv(csv_buffer, index=False)
     return csv_buffer.getvalue()
 
-
-
-# NOW define create_export_section() AFTER the above functions
 def create_export_section():
     """Create export section in the sidebar with multiple download options"""
     
@@ -551,7 +645,7 @@ def create_export_section():
         st.download_button(
             label="📊 Download as CSV",
             data=csv_content,
-            file_name=f"hr_chatbot_conversation_{timestamp}.csv",
+            file_name=f"village_chatbot_conversation_{timestamp}.csv",
             mime="text/csv",
             help="Download conversation as CSV file for spreadsheet analysis",
             use_container_width=True
@@ -563,7 +657,7 @@ def create_export_section():
         st.download_button(
             label="📄 Download as TXT",
             data=txt_content,
-            file_name=f"hr_chatbot_conversation_{timestamp}.txt",
+            file_name=f"village_chatbot_conversation_{timestamp}.txt",
             mime="text/plain",
             help="Download conversation as plain text file",
             use_container_width=True
@@ -575,7 +669,7 @@ def create_export_section():
         st.download_button(
             label="📋 Download as JSON",
             data=json_content,
-            file_name=f"hr_chatbot_conversation_{timestamp}.json",
+            file_name=f"village_chatbot_conversation_{timestamp}.json",
             mime="application/json",
             help="Download conversation as JSON file with metadata",
             use_container_width=True
@@ -630,7 +724,7 @@ def create_export_section():
                 st.download_button(
                     label="📊 CSV",
                     data=csv_content,
-                    file_name=f"hr_chatbot_conversation_{timestamp}.csv",
+                    file_name=f"village_chatbot_conversation_{timestamp}.csv",
                     mime="text/csv",
                     key="bulk_csv"
                 )
@@ -640,7 +734,7 @@ def create_export_section():
                 st.download_button(
                     label="📄 TXT",
                     data=txt_content,
-                    file_name=f"hr_chatbot_conversation_{timestamp}.txt",
+                    file_name=f"village_chatbot_conversation_{timestamp}.txt",
                     mime="text/plain",
                     key="bulk_txt"
                 )
@@ -650,7 +744,7 @@ def create_export_section():
                 st.download_button(
                     label="📋 JSON",
                     data=json_content,
-                    file_name=f"hr_chatbot_conversation_{timestamp}.json",
+                    file_name=f"village_chatbot_conversation_{timestamp}.json",
                     mime="application/json",
                     key="bulk_json"
                 )
@@ -663,8 +757,6 @@ def create_export_section():
         st.session_state.chat_history = []
         st.success("✅ All messages cleared!")
         st.rerun()
-
-
 
 if __name__ == "__main__":
     main()
